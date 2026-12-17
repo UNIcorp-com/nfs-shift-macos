@@ -1,0 +1,9 @@
+build/
+dist/
+*.dylib
+*.o
+*.icns
+*.iconset/
+.DS_Store
+__pycache__/
+*.log
