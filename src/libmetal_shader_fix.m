@@ -222,8 +222,6 @@ static id<MTLLibrary> (*orig_newLibraryWithSource)(id, SEL, NSString *, MTLCompi
 static void (*orig_newLibraryWithSourceAsync)(id, SEL, NSString *, MTLCompileOptions *, void (^)(id<MTLLibrary>, NSError *)) = NULL;
 static void (*orig_setFragmentTexture)(id, SEL, id<MTLTexture>, NSUInteger) = NULL;
 static void (*orig_setVertexTexture)(id, SEL, id<MTLTexture>, NSUInteger) = NULL;
-static void (*orig_setFragmentBuffer)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger) = NULL;
-static void (*orig_setFragmentBytes)(id, SEL, const void *, NSUInteger, NSUInteger) = NULL;
 static void (*orig_setDrawableSize)(id, SEL, CGSize) = NULL;
 static void (*orig_layerSetBounds)(id, SEL, CGRect) = NULL;
 static void (*orig_layerSetFrame)(id, SEL, CGRect) = NULL;
@@ -605,36 +603,31 @@ static NSString *dedup_samplers_by_aliasing(NSString *source) {
 
 static NSString *dedup_fragment_buffers(NSString *source) {
     if (!source || ![source containsString:@"fragment "]) return source;
-    static NSRegularExpression *s_bufRe = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        s_bufRe = [NSRegularExpression regularExpressionWithPattern:@"\\[\\[buffer\\(([0-9]+)\\)\\]\\]" options:0 error:nil];
-    });
-    NSArray<NSTextCheckingResult *> *matches = [s_bufRe matchesInString:source options:0 range:NSMakeRange(0, source.length)];
-    if (matches.count < 2) return source;
-    NSMutableDictionary<NSNumber *, NSNumber *> *seen = [NSMutableDictionary dictionary];
-    NSMutableArray<NSString *> *replacements = [NSMutableArray arrayWithCapacity:matches.count];
-    BOOL modified = NO;
-    for (NSTextCheckingResult *m in matches) {
-        NSNumber *idx = @([[source substringWithRange:[m rangeAtIndex:1]] integerValue]);
-        NSInteger c = [seen[idx] integerValue];
-        seen[idx] = @(c + 1);
-        if (c > 0 && [idx integerValue] < 8) {
-            [replacements addObject:[NSString stringWithFormat:@"[[buffer(%ld)]]", (long)([idx integerValue] + c * 15)]];
-            modified = YES;
-        } else {
-            [replacements addObject:[source substringWithRange:m.range]];
-        }
+    if ([source containsString:@"constant cbuffer_t& c [[buffer(0)]]"] &&
+        [source containsString:@"constant render_state_t& render_state [[buffer(0)]]"]) {
+        source = [source stringByReplacingOccurrencesOfString:@"constant cbuffer_t& c [[buffer(0)]]"
+                                                   withString:@"constant cbuffer_t& c [[buffer(1)]]"];
     }
-    if (!modified) return source;
-    NSMutableString *newSource = [source mutableCopy];
-    for (NSInteger i = (NSInteger)matches.count - 1; i >= 0; i--) {
-        NSTextCheckingResult *m = matches[i];
-        if (![replacements[i] isEqualToString:[source substringWithRange:m.range]]) {
-            [newSource replaceCharactersInRange:m.range withString:replacements[i]];
-        }
+    return source;
+}
+
+// Guard against cockpit HDR/Luminance_Convergence 1x1 feedback NaN/+Inf latch:
+// glass.fx (DIRT_SCRATCH crackNormal normalize(0,0,0)), pow(..., 8192), and hdrmethods_combine.fx
+// can emit NaN or >65504 FP16 overflow; IEEE fmin/fmax + output clamp with fastMathEnabled=NO
+// keeps RGBA16Float render targets strictly finite across the entire race.
+static NSString *sanitize_fragment_nan(NSString *source) {
+    if (!source || ![source containsString:@"fragment "]) return source;
+    if ([source containsString:@"fast::min("]) {
+        source = [source stringByReplacingOccurrencesOfString:@"fast::min(" withString:@"fmin("];
     }
-    return newSource;
+    if ([source containsString:@"fast::max("]) {
+        source = [source stringByReplacingOccurrencesOfString:@"fast::max(" withString:@"fmax("];
+    }
+    if ([source containsString:@"float4 oC0 [[color(0)"] && [source containsString:@"    return out;\n}"]) {
+        source = [source stringByReplacingOccurrencesOfString:@"    return out;\n}"
+                                                   withString:@"    out.oC0 = clamp(select(out.oC0, float4(0.0), !isfinite(out.oC0)), float4(-65000.0), float4(65000.0));\n    return out;\n}"];
+    }
+    return source;
 }
 
 static NSString *fix_msl_source(NSString *source) {
@@ -646,22 +639,31 @@ static NSString *fix_msl_source(NSString *source) {
         source = [source stringByReplacingOccurrencesOfString:@"constant bool s_gamma_bound = is_function_constant_defined(s_gamma_bound_tmp) ? s_gamma_bound_tmp : true;"
                                                    withString:@"constant bool s_gamma_bound = false;"];
     }
+    source = sanitize_fragment_nan(source);
     return source;
 }
 
+static MTLCompileOptions *safe_compile_options(MTLCompileOptions *options) {
+    MTLCompileOptions *opts = options ? [options copy] : [MTLCompileOptions new];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    return opts;
+}
+
 static id<MTLLibrary> hook_newLibraryWithSource(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, NSError **error) {
-    return orig_newLibraryWithSource(self, _cmd, fix_msl_source(source), options, error);
+    return orig_newLibraryWithSource(self, _cmd, fix_msl_source(source), safe_compile_options(options), error);
 }
 
 static void hook_newLibraryWithSourceAsync(id self, SEL _cmd, NSString *source, MTLCompileOptions *options, void (^ch)(id<MTLLibrary>, NSError *)) {
-    orig_newLibraryWithSourceAsync(self, _cmd, fix_msl_source(source), options, ch);
+    orig_newLibraryWithSourceAsync(self, _cmd, fix_msl_source(source), safe_compile_options(options), ch);
 }
 
 static void hook_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> tex, NSUInteger index) {
     orig_setFragmentTexture(self, _cmd, tex, index);
     if (index < 16) {
         orig_setFragmentTexture(self, _cmd, tex, index + 16);
-        orig_setFragmentTexture(self, _cmd, tex, index + 32);
     }
 }
 
@@ -670,27 +672,33 @@ static void hook_setVertexTexture(id self, SEL _cmd, id<MTLTexture> tex, NSUInte
     if (index < 16) orig_setVertexTexture(self, _cmd, tex, index + 16);
 }
 
-static void hook_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buf, NSUInteger offset, NSUInteger index) {
-    orig_setFragmentBuffer(self, _cmd, buf, offset, index);
-    if (index < 8) orig_setFragmentBuffer(self, _cmd, buf, offset, index + 15);
-}
-
-static void hook_setFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
-    orig_setFragmentBytes(self, _cmd, bytes, length, index);
-    if (index < 8) orig_setFragmentBytes(self, _cmd, bytes, length, index + 15);
-}
-
 static void hook_encoder_class(Class encClass) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         swizzle_method(encClass, @selector(setFragmentTexture:atIndex:), (IMP)hook_setFragmentTexture, (IMP *)&orig_setFragmentTexture);
         swizzle_method(encClass, @selector(setVertexTexture:atIndex:), (IMP)hook_setVertexTexture, (IMP *)&orig_setVertexTexture);
-        swizzle_method(encClass, @selector(setFragmentBuffer:offset:atIndex:), (IMP)hook_setFragmentBuffer, (IMP *)&orig_setFragmentBuffer);
-        swizzle_method(encClass, @selector(setFragmentBytes:length:atIndex:), (IMP)hook_setFragmentBytes, (IMP *)&orig_setFragmentBytes);
     });
 }
 
+// Clamp attachmentless 16384x16384 dummy render passes emitted by DXVK/MoltenVK:
+// prevents AGX tile-memory overflow (IOGPUCommandQueueErrorDomain Code=269 / 0000010d)
+// that otherwise aborts ~45 command buffers/sec and drops cockpit/mirror/envmap passes.
 static id hook_renderCommandEncoderWithDescriptor(id self, SEL _cmd, MTLRenderPassDescriptor *desc) {
+    if (desc && (desc.renderTargetWidth > 2048 || desc.renderTargetHeight > 2048)) {
+        BOOL hasAttachment = (desc.depthAttachment.texture != nil) || (desc.stencilAttachment.texture != nil);
+        if (!hasAttachment) {
+            for (NSUInteger i = 0; i < 8; i++) {
+                if (desc.colorAttachments[i].texture != nil) {
+                    hasAttachment = YES;
+                    break;
+                }
+            }
+        }
+        if (!hasAttachment) {
+            if (desc.renderTargetWidth > 2048) desc.renderTargetWidth = 2048;
+            if (desc.renderTargetHeight > 2048) desc.renderTargetHeight = 2048;
+        }
+    }
     id enc = orig_renderCommandEncoderWithDescriptor(self, _cmd, desc);
     if (enc) hook_encoder_class([enc class]);
     return enc;
