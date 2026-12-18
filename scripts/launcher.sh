@@ -206,6 +206,9 @@ d3d9.lenientClear = True
 d3d9.deviceLossOnFocusLoss = False
 d3d9.countLosableResources = False
 d3d9.forceSamplerTypeSpecConstants = False
+d3d9.evictManagedOnUnlock = True
+d3d9.floatEmulation = Strict
+d3d9.strictPow = True
 d3d9.maxAvailableMemory = 2048
 d3d9.samplerAnisotropy = 4
 d3d9.maxFrameRate = 60
@@ -274,6 +277,7 @@ write_gfx_xml "$GAME_DIR"
 # 10. Runtime Environment Configuration
 export WINEARCH="win64"
 export WINEPREFIX="$WINE_PREFIX"
+export WINE_LARGE_ADDRESS_AWARE=1
 export DYLD_FALLBACK_LIBRARY_PATH="$WINE_LIB:$WINE_LIB/wine/x86_64-unix:${DYLD_FALLBACK_LIBRARY_PATH:-/usr/lib}"
 
 if [ -n "$MOLTENVK_PATH" ]; then
@@ -290,14 +294,14 @@ export WINEMSYNC=1
 export WINEESYNC=0
 export WINEFSYNC=0
 export WINEDEBUG="${WINEDEBUG:--all}"
-export DXVK_LOG_LEVEL="error"
+export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-error}"
 
 export MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION=1
-export MVK_CONFIG_FAST_MATH_ENABLED=1
+export MVK_CONFIG_FAST_MATH_ENABLED=0
 export MVK_CONFIG_USE_COMMAND_POOLING=1
 export MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0
 export MVK_CONFIG_ALLOW_METAL_EVENTS=0
-export MVK_CONFIG_LOG_LEVEL=0
+export MVK_CONFIG_LOG_LEVEL="${MVK_CONFIG_LOG_LEVEL:-0}"
 
 # 11. Launch Game
 cd "$GAME_DIR"
